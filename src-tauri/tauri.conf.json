@@ -1,0 +1,45 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "IronSSH",
+  "version": "0.1.7",
+  "identifier": "com.jopa.ironssh",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "IronSSH v0.1.7",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 900,
+        "minHeight": 560
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "createUpdaterArtifacts": true,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  },
+  "plugins": {
+    "updater": {
+      "dialog": false,
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEFFNDZFRjEwQjE5MTdCQzQKUldURWU1R3hFTzlHcmhlK1RYc2RXdGVEZXpqT0JPVHJQQzNzNlRFNmlkQnN2WlVFa0tXeGFwMHQK",
+      "endpoints": ["https://pub-0974b4dc750a486988bd84ce2d5b71b3.r2.dev/latest.json"]
+    }
+  }
+}
