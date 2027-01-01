@@ -1,0 +1,262 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']          # 打 v0.1.0 这样的 tag 触发
+  workflow_dispatch:      # 也可在 Actions 页面手动触发
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            args: ''
+            artifact: win
+          # macos-13 (2025-12-04) 与 macos-14 (2026-11-02) 均已退役；arm64 用 macos-15，Intel 用 macos-15-intel
+          - platform: macos-15
+            args: '--target aarch64-apple-darwin'
+            artifact: mac-arm64
+          - platform: macos-15-intel
+            args: '--target x86_64-apple-darwin'
+            artifact: mac-x64
+          - platform: ubuntu-22.04
+            args: ''
+            artifact: linux
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            libgtk-3-dev \
+            librsvg2-dev \
+            libsecret-1-dev \
+            libdbus-1-dev \
+            patchelf \
+            xdg-utils \
+            pkg-config
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ startsWith(matrix.platform, 'macos-') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - run: npm ci
+
+      - name: Verify version consistency
+        # Windows runner 默认 shell 是 pwsh，这段是 bash 语法，必须显式指定 bash
+        shell: bash
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          for f in package.json src-tauri/tauri.conf.json; do
+            ACTUAL=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['version'])" "$f")
+            [ "$ACTUAL" = "$VER" ] || { echo "$f 版本 $ACTUAL 与 tag $VER 不一致"; exit 1; }
+          done
+          ACTUAL=$(python3 -c "import re,sys; print(re.search(r'^version\s*=\s*\"([^\"]+)\"', open(sys.argv[1]).read(), re.M).group(1))" src-tauri/Cargo.toml)
+          [ "$ACTUAL" = "$VER" ] || { echo "Cargo.toml 版本 $ACTUAL 与 tag $VER 不一致"; exit 1; }
+
+      # 构建时按仓库变量注入 R2 更新清单地址（tauri.conf.json 里的 endpoints 仅作本地默认）
+      - name: Inject R2 updater endpoint
+        shell: bash
+        env:
+          R2_PUBLIC_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL || vars.R2_PUBLIC_BASE_URL }}
+        run: |
+          test -n "$R2_PUBLIC_BASE_URL" || { echo "缺少 R2_PUBLIC_BASE_URL（Secrets 或 Variables）"; exit 1; }
+          python3 -c "
+          import json, sys
+          base = sys.argv[1].rstrip('/')
+          with open('src-tauri/tauri.release.conf.json', 'w', encoding='utf-8') as f:
+              json.dump({'plugins': {'updater': {'endpoints': [base + '/latest.json']}}}, f)
+          " "$R2_PUBLIC_BASE_URL"
+
+      # 直接调用 Tauri CLI 构建与生成 updater 签名，不创建 GitHub Release：
+      # 真正发布走 Cloudflare R2（publish-r2），避免受 GITHUB_TOKEN 的 Release 写权限限制
+      - name: Build Tauri app
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npm run tauri build -- ${{ matrix.args }} --config src-tauri/tauri.release.conf.json
+
+      # Tauri 2 原生模式生成的 macOS 更新包固定叫 IronSSH.app.tar.gz（不带架构后缀），
+      # 两个架构的 artifact 合并会撞名，且 publish_gitee.py 按 *_aarch64 / *_x64 匹配。
+      # 重命名不改文件内容，minisign 签名针对内容验签，沿用原 .sig 依然有效。
+      - name: Tag macOS updater bundle with arch
+        if: startsWith(matrix.platform, 'macos-')
+        shell: bash
+        run: |
+          case "${{ matrix.artifact }}" in
+            mac-arm64) arch="aarch64" ;;
+            mac-x64)   arch="x64" ;;
+            *) echo "unknown mac artifact: ${{ matrix.artifact }}"; exit 1 ;;
+          esac
+          count=0
+          while IFS= read -r -d '' f; do
+            mv "$f" "${f%.app.tar.gz}_${arch}.app.tar.gz"
+            mv "$f.sig" "${f%.app.tar.gz}_${arch}.app.tar.gz.sig"
+            count=$((count + 1))
+          done < <(find src-tauri/target -type f -name 'IronSSH.app.tar.gz' -print0)
+          [ "$count" -eq 1 ] || { echo "expected 1 macOS updater bundle, found $count"; exit 1; }
+
+      - name: Upload bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.artifact }}
+          path: |
+            src-tauri/target/release/bundle/**/*.msi
+            src-tauri/target/release/bundle/**/*.exe
+            src-tauri/target/release/bundle/**/*.sig
+            src-tauri/target/release/bundle/**/*.dmg
+            src-tauri/target/release/bundle/**/*.deb
+            src-tauri/target/release/bundle/**/*.AppImage
+            src-tauri/target/release/bundle/**/*.rpm
+            src-tauri/target/release/bundle/**/*.app.tar.gz
+            src-tauri/target/*/release/bundle/**/*.msi
+            src-tauri/target/*/release/bundle/**/*.exe
+            src-tauri/target/*/release/bundle/**/*.sig
+            src-tauri/target/*/release/bundle/**/*.dmg
+            src-tauri/target/*/release/bundle/**/*.deb
+            src-tauri/target/*/release/bundle/**/*.AppImage
+            src-tauri/target/*/release/bundle/**/*.rpm
+            src-tauri/target/*/release/bundle/**/*.app.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  publish-gitea:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release to Gitea
+        env:
+          GITEA_HOST: https://git.aaio.top
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+          GITEA_OWNER: jopa
+          GITEA_REPO: LronSSH
+          TAG: ${{ github.ref_name }}
+        run: |
+          API="${GITEA_HOST}/api/v1/repos/${GITEA_OWNER}/${GITEA_REPO}"
+          AUTH="Authorization: token ${GITEA_TOKEN}"
+
+          # 0) 校验 GITEA_TOKEN 是否具备 API 权限
+          if ! curl -sf -H "$AUTH" "${API}" > /dev/null; then
+            echo "GITEA_TOKEN 无效或缺少 API 权限，请检查 GitHub Secrets"
+            exit 1
+          fi
+
+          # 1) 创建 Release（已存在则取现有），拿到 release id
+          RID=$(curl -s -H "$AUTH" "${API}/releases/tags/${TAG}" | jq -r '.id // empty')
+          if [ -z "$RID" ]; then
+            RID=$(curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" \
+              -d "{\"tag_name\":\"${TAG}\",\"name\":\"IronSSH ${TAG}\",\"body\":\"GitHub Actions 自动构建的三平台安装包\"}" \
+              "${API}/releases" | jq -r '.id')
+          fi
+          test -n "$RID" || { echo "Failed to create Gitea release"; exit 1; }
+
+          # 2) 逐个上传安装包（application/octet-stream + name 查询参数）
+          find dist -type f \( -name '*.msi' -o -name '*.exe' -o -name '*.dmg' \
+               -o -name '*.deb' -o -name '*.AppImage' -o -name '*.rpm' \) | while read -r f; do
+            NAME=$(basename "$f")
+            echo "Uploading ${NAME} ..."
+            curl -s -f -X POST -H "$AUTH" -H "Content-Type: application/octet-stream" \
+              --data-binary @"$f" "${API}/releases/${RID}/assets?name=${NAME}" > /dev/null
+          done
+
+  publish-r2:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      # download-artifact 会保留 target/<triple>/release/bundle/... 的相对路径，
+      # 若不扁平化，aws s3 sync 上传的 key 带目录，而 latest.json 指向根路径文件 → 404。
+      - name: Flatten artifacts
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil, sys
+
+          dist = Path("dist")
+          root = dist.resolve()
+          count = 0
+          for p in sorted(dist.rglob("*")):
+              if not p.is_file() or p.parent.resolve() == root:
+                  continue
+              rel = p.relative_to(dist)
+              # linuxdeploy 等打包工具不是发布产物，跳过
+              if "tools" in rel.parts:
+                  continue
+              target = root / p.name
+              if target.exists():
+                  sys.exit(f"duplicate artifact name: {p} -> {target}")
+              shutil.move(str(p), str(target))
+              count += 1
+          print(f"flattened {count} files into dist root")
+          PY
+
+      - name: Install AWS CLI
+        run: pip install --quiet awscli
+
+      - name: Generate latest.json
+        env:
+          TAG: ${{ github.ref_name }}
+          R2_PUBLIC_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL || vars.R2_PUBLIC_BASE_URL }}
+          DIST: dist
+        run: python3 .github/scripts/publish_r2.py
+
+      - name: Upload to Cloudflare R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET || vars.R2_BUCKET }}
+        run: |
+          test -n "$CLOUDFLARE_ACCOUNT_ID" || { echo "缺少 secrets.CLOUDFLARE_ACCOUNT_ID"; exit 1; }
+          test -n "$R2_BUCKET" || { echo "缺少 R2_BUCKET（Secrets 或 Variables）"; exit 1; }
+          ENDPOINT="https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          # --delete：同步后删除桶中本次构建不再产出的旧对象，避免跨版本残留垃圾
+          aws s3 sync dist "s3://${R2_BUCKET}" --endpoint-url "$ENDPOINT" --no-progress --delete
+          # 清单单独上传并禁止缓存，避免升级后拿到旧 latest.json
+          aws s3 cp dist/latest.json "s3://${R2_BUCKET}/latest.json" \
+            --endpoint-url "$ENDPOINT" \
+            --cache-control "no-cache, no-store, must-revalidate"
+
+      - name: Verify public URLs
+        env:
+          DIST: dist
+        run: python3 .github/scripts/publish_r2.py --verify
